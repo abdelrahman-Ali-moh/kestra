@@ -1,0 +1,248 @@
+id: odoo_project_pipeline
+namespace: bin_shujaa
+
+variables:
+  odoo_url: "https://hadi-bin-shujaa-live-18220308.dev.odoo.com"
+  odoo_db: "hadi-bin-shujaa-live-18220308"
+
+tasks:
+
+  # ══════════════════════════════════════════════════════
+  # BRONZE — raw pull from Odoo, no transformation
+  # ══════════════════════════════════════════════════════
+  - id: bronze_extract
+    type: io.kestra.plugin.scripts.python.Script
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    beforeCommands:
+      - pip install requests --quiet
+    env:
+      ODOO_USERNAME: "{{ kv('ODOO_USERNAME') }}"
+      ODOO_PASSWORD: "{{ kv('ODOO_PASSWORD') }}"
+    outputFiles:
+      - "bronze_*.json"
+    script: |
+      import os, json, requests
+
+      URL = "{{ vars.odoo_url }}"
+      DB  = "{{ vars.odoo_db }}"
+      USERNAME = os.environ["ODOO_USERNAME"]
+      PASSWORD = os.environ["ODOO_PASSWORD"]
+
+      session = requests.Session()
+      auth = session.post(f"{URL}/web/session/authenticate", json={
+          "jsonrpc": "2.0", "method": "call",
+          "params": {"db": DB, "login": USERNAME, "password": PASSWORD}
+      }).json().get("result", {})
+      uid = auth.get("uid")
+      if not uid:
+          raise RuntimeError("Odoo authentication failed")
+      print(f"[OK] Logged in as UID {uid}")
+
+      YEARS = [
+          {"label": "2024", "from": "2024-01-01 00:00:00", "to": "2024-12-31 23:59:59"},
+          {"label": "2025", "from": "2025-01-01 00:00:00", "to": "2025-12-31 23:59:59"},
+          {"label": "2026", "from": "2026-01-01 00:00:00", "to": "2026-12-31 23:59:59"},
+      ]
+      TARGETS = [
+          ("project.task", "create_date"),
+          ("project.achievement", "create_date"),
+      ]
+
+      def get_fields(model):
+          r = session.post(f"{URL}/web/dataset/call_kw", json={
+              "jsonrpc": "2.0", "method": "call",
+              "params": {"model": model, "method": "fields_get", "args": [],
+                         "kwargs": {"attributes": ["string", "type"],
+                                    "context": {"allowed_company_ids": [1, 2]}}}
+          }).json().get("result", {})
+          return {k: v for k, v in r.items()
+                  if v.get("type") not in ("one2many", "many2many", "binary")}
+
+      def fetch_all(model, fields, date_field, dfrom, dto, batch=1000):
+          domain = [[date_field, ">=", dfrom], [date_field, "<=", dto]]
+          records, offset = [], 0
+          while True:
+              resp = session.post(f"{URL}/web/dataset/call_kw", json={
+                  "jsonrpc": "2.0", "method": "call",
+                  "params": {"model": model, "method": "search_read", "args": [domain],
+                             "kwargs": {"fields": fields, "limit": batch, "offset": offset,
+                                        "context": {"allowed_company_ids": [1, 2]}}}
+              }).json()
+              chunk = resp.get("result", [])
+              if not chunk:
+                  break
+              records.extend(chunk)
+              offset += batch
+          return records
+
+      for model, date_field in TARGETS:
+          fields_meta = get_fields(model)
+          field_list = list(fields_meta.keys())
+          for year in YEARS:
+              records = fetch_all(model, field_list, date_field, year["from"], year["to"])
+              fname = f"bronze_{model.replace('.', '_')}_{year['label']}.json"
+              with open(fname, "w", encoding="utf-8") as f:
+                  json.dump({"fields": fields_meta, "records": records}, f, ensure_ascii=False)
+              print(f"[BRONZE] {fname}: {len(records):,} records")
+
+  # ══════════════════════════════════════════════════════
+  # SILVER — flatten, type-cast, drop empty/complex columns
+  # ══════════════════════════════════════════════════════
+  - id: silver_clean
+    type: io.kestra.plugin.scripts.python.Script
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    beforeCommands:
+      - pip install pandas --quiet
+    inputFiles: "{{ outputs.bronze_extract.outputFiles }}"
+    outputFiles:
+      - "silver_*.csv"
+    script: |
+      import json, glob, pandas as pd
+
+      def resolve(val):
+          if val is False or val is None:
+              return None
+          if isinstance(val, list):
+              return val[1] if len(val) == 2 else None
+          if isinstance(val, dict):
+              return str(val)
+          return val
+
+      def safe_bool(s):
+          def conv(v):
+              if pd.isna(v): return None
+              if isinstance(v, bool): return v
+              if isinstance(v, str): return v.lower() in ("true", "1", "yes", "on")
+              if isinstance(v, (int, float)): return bool(v)
+              return None
+          return s.apply(conv)
+
+      def safe_date(s):
+          if s.empty:
+              return s
+          clean = s.apply(lambda x: None if (pd.isna(x) or x is False or str(x).lower() in ("false", "none", "nat")) else str(x))
+          parsed = pd.to_datetime(clean, errors="coerce")
+          nn = parsed.dropna()
+          if nn.empty:
+              return pd.Series([None] * len(s), index=s.index)
+          has_time = (nn.dt.hour != 0).any() or (nn.dt.minute != 0).any() or (nn.dt.second != 0).any()
+          fmt = "%Y-%m-%d %H:%M:%S" if has_time else "%Y-%m-%d"
+          return parsed.dt.strftime(fmt).where(parsed.notna(), None)
+
+      for path in glob.glob("bronze_*.json"):
+          with open(path, encoding="utf-8") as f:
+              payload = json.load(f)
+          field_meta, records = payload["fields"], payload["records"]
+          if not records:
+              print(f"[SKIP] {path}: no records")
+              continue
+
+          df = pd.DataFrame(records)
+          for c in df.columns:
+              df[c] = df[c].apply(resolve)
+
+          for c in df.columns:
+              ftype = field_meta.get(c, {}).get("type", "char")
+              if ftype in ("date", "datetime"):
+                  df[c] = safe_date(df[c])
+              elif ftype == "boolean":
+                  df[c] = safe_bool(df[c])
+              elif ftype in ("integer",):
+                  df[c] = pd.to_numeric(df[c], errors="coerce")
+              elif ftype in ("float", "monetary"):
+                  df[c] = pd.to_numeric(df[c], errors="coerce").astype("float64")
+              else:
+                  df[c] = df[c].apply(lambda x: str(x) if pd.notna(x) else None)
+
+          drop_cols = []
+          for c in df.columns:
+              if df[c].isna().all():
+                  drop_cols.append(c)
+                  continue
+              sample = df[c].dropna().iloc[0] if df[c].dropna().size else None
+              if isinstance(sample, (list, dict, tuple)):
+                  drop_cols.append(c)
+          if drop_cols:
+              df = df.drop(columns=drop_cols)
+
+          out_name = path.replace("bronze_", "silver_").replace(".json", ".csv")
+          df.to_csv(out_name, index=False, encoding="utf-8-sig")
+          print(f"[SILVER] {out_name}: {len(df):,} rows | {len(df.columns)} cols")
+
+  # ══════════════════════════════════════════════════════
+  # GOLD — split by company, final business-ready CSVs
+  # ══════════════════════════════════════════════════════
+  - id: gold_layer
+    type: io.kestra.plugin.scripts.python.Script
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+    containerImage: python:3.11-slim
+    beforeCommands:
+      - pip install pandas --quiet
+    inputFiles: "{{ outputs.silver_clean.outputFiles }}"
+    outputFiles:
+      - "gold_*.csv"
+    script: |
+      import glob, pandas as pd
+      from datetime import datetime
+
+      COMPANY_SUFFIX_MAP = {
+          "شركة الراية النجدية للمقاولات": "al_raya",
+          "Al Raya": "al_raya",
+          "شركة هادي بن شجاع للمقاولات": "bin_shujaa",
+          "Main Branch": "bin_shujaa",
+      }
+      RUN_TIME = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+      def detect_company_col(df):
+          for c in ("company_id", "branch_id"):
+              if c in df.columns and any(v in COMPANY_SUFFIX_MAP for v in df[c].dropna().unique()):
+                  return c
+          return None
+
+      for path in glob.glob("silver_*.csv"):
+          df = pd.read_csv(path)
+          base = path.replace("silver_", "").replace(".csv", "")
+          col = detect_company_col(df)
+
+          df["_pipeline_updated_at"] = RUN_TIME
+          df["_record_count"] = len(df)
+
+          if col is None:
+              out = f"gold_{base}_all.csv"
+              df.to_csv(out, index=False, encoding="utf-8-sig")
+              print(f"[GOLD] {out}: {len(df):,} rows (no company split)")
+              continue
+
+          for suffix in ("al_raya", "bin_shujaa"):
+              aliases = {k for k, v in COMPANY_SUFFIX_MAP.items() if v == suffix}
+              sub = df[df[col].isin(aliases)]
+              if sub.empty:
+                  continue
+              out = f"gold_{base}_{suffix}.csv"
+              sub.to_csv(out, index=False, encoding="utf-8-sig")
+              print(f"[GOLD] {out}: {len(sub):,} rows")
+
+  # ══════════════════════════════════════════════════════
+  # PUBLISH — copy Gold CSVs to a local folder for Power BI
+  # (runs directly on the Kestra server, not a sibling Docker
+  #  container, so it can see the host-mounted /kestra_output)
+  # ══════════════════════════════════════════════════════
+  - id: publish_to_local
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    inputFiles: "{{ outputs.gold_layer.outputFiles }}"
+    commands:
+      - mkdir -p /kestra_output/gold
+      - cp gold_*.csv /kestra_output/gold/
+      - echo "Copied to /kestra_output/gold"
+
+triggers:
+  - id: every_6_hours
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 */6 * * *"
