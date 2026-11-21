@@ -1,21 +1,3 @@
-"""
-╔══════════════════════════════════════════════════════════════╗
-║   ODOO → CSV PIPELINE — PROJECT MODULE                        ║
-║   بسيط وسريع — بدون Spark / Delta / Java خالص                 ║
-║                                                                ║
-║   البيانات بتتكتب ملفات CSV في مجلد محلي:                     ║
-║      ./csv_data/<table_name>.csv                              ║
-║                                                                ║
-║   Models: project.task, project.achievement                   ║
-╚══════════════════════════════════════════════════════════════╝
-
-تثبيت (مرة واحدة فقط):
-    pip install pandas requests
-
-تشغيل:
-    python odoo_csv_pipeline.py
-"""
-
 import os
 import sys
 import warnings
@@ -34,15 +16,15 @@ BASE_DIR = os.path.join(os.getcwd(), "csv_data")
 os.makedirs(BASE_DIR, exist_ok=True)
 
 # ── CONFIG ────────────────────────────────────────────────────
-URL      = "https://hadi-bin-shujaa-live-18220308.dev.odoo.com"
-DB       = "hadi-bin-shujaa-live-18220308"
+URL      = "https://hadi-bin-shujaa-live-**********.dev.odoo.com"
+DB       = "hadi-bin-shujaa-live-************"
 USERNAME = os.environ.get("ODOO_USERNAME", "")
 PASSWORD = os.environ.get("ODOO_PASSWORD", "")
 
 if not PASSWORD:
     raise RuntimeError(
-        "❌ ODOO_PASSWORD غير موجود. حدده كمتغير بيئة قبل التشغيل:\n"
-        '   setx ODOO_PASSWORD "your_password_or_api_key"   (ثم افتح CMD جديد)'
+        "❌ ODOO_PASSWORD:\n"
+        '   setx ODOO_PASSWORD "your_password_or_api_key"   '
     )
 
 RUN_TIME = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
