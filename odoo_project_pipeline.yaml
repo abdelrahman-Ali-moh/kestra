@@ -2,8 +2,8 @@ id: odoo_project_pipeline
 namespace: bin_shujaa
 
 variables:
-  odoo_url: "https://hadi-bin-shujaa-live-18220308.dev.odoo.com"
-  odoo_db: "hadi-bin-shujaa-live-18220308"
+  odoo_url: "*************************************.odoo.com"
+  odoo_db: "***********************************************"
 
 tasks:
 
