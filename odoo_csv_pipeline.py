@@ -16,8 +16,8 @@ BASE_DIR = os.path.join(os.getcwd(), "csv_data")
 os.makedirs(BASE_DIR, exist_ok=True)
 
 # ── CONFIG ────────────────────────────────────────────────────
-URL      = "https://hadi-bin-shujaa-live-**********.dev.odoo.com"
-DB       = "hadi-bin-shujaa-live-************"
+URL      = "********************************.dev.odoo.com"
+DB       = "*********************************************"
 USERNAME = os.environ.get("ODOO_USERNAME", "")
 PASSWORD = os.environ.get("ODOO_PASSWORD", "")
 
